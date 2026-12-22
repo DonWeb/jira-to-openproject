@@ -56,7 +56,30 @@ from src.utils.rails_journal_user import prepend_to_script
 # ``openproject_client``.
 BATCH_SIZE_DEFAULT: int = 50
 SAFE_OFFSET_LIMIT: int = 5000
+
+# How long a file-based query is given, end to end. Both halves of the wait read
+# it: the console watches its pane for the script's completion marker, and the
+# poller then watches for the JSON file over SSH. They used to hold different
+# numbers — 90s and 600s — which meant any script slower than 90s logged a
+# failure and then quietly succeeded on the second wait. ``sprint_epic`` takes
+# ~195s and did exactly that.
+_DEFAULT_RESULT_WAIT_SECONDS: int = 600
+
 from src.infrastructure.openproject.openproject_client import OpenProjectClient
+
+
+def result_wait_seconds() -> int:
+    """Seconds to wait for a file-based query's result, env-overridable."""
+    raw = os.environ.get("J2O_QUERY_RESULT_WAIT_SECONDS")
+    if not raw:
+        return _DEFAULT_RESULT_WAIT_SECONDS
+    try:
+        return int(raw)
+    except ValueError:
+        # An unparseable override falls back to the default rather than to some
+        # unrelated shorter window, which is what silently shrank this wait 10x
+        # once already.
+        return _DEFAULT_RESULT_WAIT_SECONDS
 
 
 class OpenProjectRailsRunnerService:
@@ -647,6 +670,18 @@ class OpenProjectRailsRunnerService:
                 target = client.rails_client._get_target()
                 tmux = shutil.which("tmux") or "tmux"
 
+                # Typing into a console that is still evaluating is exactly the
+                # input-during-eval that corrupts Reline's line buffer and
+                # wedges the prompt for the rest of the run. Every other sender
+                # goes through ``_send_command_to_tmux``, which waits first;
+                # this one wrote straight to the pane. It matters more as the
+                # data grows, because that is when the previous script is still
+                # running when the next batch is ready to go.
+                if not client.rails_client._wait_for_console_ready(target, timeout=30, reset_on_stall=True):
+                    pane = client.rails_client.capture_pane_tail()
+                    q_msg = f"Console not ready for execute_script_with_data; pane tail:\n{pane}"
+                    raise ConsoleNotReadyError(q_msg)
+
                 # Define the unique markers for this execution; the script
                 # uses these instead of hardcoded markers.
                 marker_setup = f"$j2o_start_marker = '{unique_start_marker}'; $j2o_end_marker = '{unique_end_marker}'"
@@ -671,6 +706,10 @@ class OpenProjectRailsRunnerService:
                 start_time = time.time()
                 output = ""
                 found_markers = False
+                # Backs off from 200ms: each poll captures 2000 pane lines, and
+                # at a 300s timeout a fixed 200ms cadence spends the whole wait
+                # re-reading the same buffer 1500 times.
+                poll_interval = 0.2
 
                 while time.time() - start_time < effective_timeout:
                     cap = subprocess.run(
@@ -700,11 +739,19 @@ class OpenProjectRailsRunnerService:
                                         output = normalized
                                         break
 
-                    time.sleep(0.2)  # Poll every 200ms
+                    time.sleep(poll_interval)
+                    poll_interval = min(poll_interval * 1.5, 2.0)
 
                 if not found_markers:
+                    # Say which way this failed. The script is very likely
+                    # still running — the marker is the last thing it prints —
+                    # so the next caller must not assume a free console, and
+                    # whoever reads the log should know the batch was not
+                    # necessarily rejected, just not waited out.
                     self._logger.warning(
-                        "JSON_OUTPUT_END_%s marker not found within %d seconds",
+                        "JSON_OUTPUT_END_%s marker not found within %ds; the script may still be "
+                        "running in the console. Raise the timeout for this call if batches of this "
+                        "size routinely take longer.",
                         exec_id,
                         effective_timeout,
                     )
@@ -725,6 +772,14 @@ class OpenProjectRailsRunnerService:
                     stdout, stderr, rc = client.docker_client.execute_command(
                         runner_cmd,
                         timeout=timeout or 120,
+                        # The caller's script is arbitrary and usually writes
+                        # (journal batches, attachment uploads). Returning the
+                        # exit code rather than raising also makes the ``rc !=
+                        # 0`` check below reachable — with the default
+                        # ``check=True`` it never was, and the failure surfaced
+                        # as a bare SSHCommandError with no mention of Rails.
+                        check=False,
+                        retry=False,
                     )
                     if rc != 0:
                         q_msg = f"rails runner failed (rc={rc}): {stderr[:500]}"
@@ -938,14 +993,22 @@ class OpenProjectRailsRunnerService:
         Args:
             query: Rails query to execute; will be coerced to JSON in Ruby
             container_file: Absolute path inside the container to write JSON content
-            timeout: Optional Ruby execution timeout. When ``None`` the per-path
-                defaults are used: 90s for the persistent tmux console
-                ``execute()`` call and 300s for ``bundle exec rails runner``
-                subprocesses (the runner has higher cold-start cost on large
-                projects). These values are deliberately tighter than the
-                ``RailsConsoleClient.command_timeout`` default (180s) — large
-                JSON queries should fail fast when the console is unstable so
-                the rails-runner fallback can take over.
+            timeout: Optional Ruby execution timeout. When ``None`` the console
+                path uses :func:`result_wait_seconds` — the same budget the
+                result-file poll below gets — and ``bundle exec rails runner``
+                subprocesses use 300s (the runner has higher cold-start cost on
+                large projects).
+
+                The console default used to be 90s, on the reasoning that a
+                large JSON query should fail fast so the rails-runner fallback
+                could take over. That reasoning no longer holds: the fallback
+                fires on console *exceptions*, and a completion marker that
+                simply arrives late is not one — the call warns and lets the
+                result-file poll finish the job. So a short value here bought
+                nothing and cost a scary log line on every script slower than
+                90s, plus a switch from cheap local tmux polling to SSH
+                polling. A genuinely wedged console still fails fast, through
+                ``_has_fatal_console_error``.
 
         Returns:
             Parsed JSON data
@@ -1069,7 +1132,7 @@ class OpenProjectRailsRunnerService:
                 try:
                     _console_output = client.rails_client.execute(
                         f"load '{runner_script_path}'",
-                        timeout=timeout or 90,
+                        timeout=timeout or result_wait_seconds(),
                         suppress_output=True,
                     )
                     self.check_console_output_for_errors(
@@ -1105,7 +1168,7 @@ class OpenProjectRailsRunnerService:
             try:
                 _console_output = client.rails_client.execute(
                     ruby_script,
-                    timeout=timeout or 90,
+                    timeout=timeout or result_wait_seconds(),
                     suppress_output=True,
                 )
                 self.check_console_output_for_errors(
@@ -1165,15 +1228,7 @@ class OpenProjectRailsRunnerService:
         client = self._client
         ssh_command = f"docker exec {shlex.quote(client.container_name)} cat {shlex.quote(container_file)}"
 
-        wait_env = os.environ.get("J2O_QUERY_RESULT_WAIT_SECONDS")
-        try:
-            max_wait_seconds = int(wait_env) if wait_env else 600
-        except Exception:
-            # Invalid env value: fall back to the same 600s default as the
-            # no-env branch instead of an unrelated 60s short window. The
-            # original 60s here was a copy-paste from another caller and
-            # made invalid env values silently shrink the wait by 10×.
-            max_wait_seconds = 600
+        max_wait_seconds = result_wait_seconds()
         poll_interval = 0.5
         attempts = max(1, int(max_wait_seconds / poll_interval))
 

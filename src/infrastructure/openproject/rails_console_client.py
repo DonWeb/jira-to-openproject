@@ -363,13 +363,49 @@ class RailsConsoleClient:
         parked on a continuation prompt. Callers waiting on a side effect of a
         script (a result file, say) use this to tell "still working" from
         "finished, and never going to produce it".
+
+        An idle prompt is the *end* of its line: IRB printed it and is waiting
+        for someone to type. When source follows it on the same line, that
+        source is the command IRB echoed and is now evaluating —
+
+            open-project(prod):005> load '/tmp/j2o_bulk_ab12.rb'
+
+        — and calling that settled is how the 2026-09-16 run dropped 13893
+        comments. Five bulk-comment batches were declared lost 15 seconds in,
+        while the console was still writing them, because the only thing on the
+        pane was the echo of the ``load`` that started them.
+
+        The distinction lives here rather than in ``_get_console_state``
+        because it is only correct for this question. Readiness keys off the
+        same echoed line by design — 628 of 670 archived captures end on one —
+        and moving the rule there would make every command wait out its full
+        timeout before returning output it already had.
         """
         try:
-            state = self._get_console_state(self.capture_pane_tail(lines=10))
+            pane = self.capture_pane_tail(lines=10)
+            state = self._get_console_state(pane)
         except Exception:
             # Unknown beats a wrong answer: keep the caller waiting.
             return True
+
+        if state["state"] == "ready" and self._prompt_has_trailing_source(state["prompt"] or ""):
+            return True
+
         return state["state"] not in {"ready", "awaiting_input"}
+
+    @staticmethod
+    def _prompt_has_trailing_source(last_line: str) -> bool:
+        """Whether an echoed command follows the prompt on ``last_line``.
+
+        Empty for a prompt the console is genuinely parked at, which is what a
+        finished script leaves behind: IRB prints a fresh prompt and stops.
+        """
+        matches = list(_RE_IRB_PROMPT.finditer(last_line))
+        if not matches:
+            # A bare ``>>`` / ``pry>`` prompt matches only at end of line, so
+            # there is nothing after it by construction.
+            return False
+        return bool(last_line[matches[-1].end() :].strip())
 
     def last_ruby_error(self) -> str | None:
         """Return the most recent ``Ruby error:`` line in the pane, if any.
@@ -542,6 +578,14 @@ class RailsConsoleClient:
         error_marker_cmd = f'puts "--EXEC_ERROR--{marker_id}"'
         error_marker_out = f"--EXEC_ERROR--{marker_id}"
 
+        # A completion marker the *source* cannot contain. tmux echoes every
+        # line we paste, so waiting for a marker that appears verbatim in the
+        # script matches the echo and reports the script finished before it
+        # started. Ruby joins the halves at run time; only the printed line is
+        # contiguous, so only real output can satisfy the wait.
+        done_marker_cmd = f'puts("--EXEC_" + "DONE--{marker_id}")'
+        done_marker_out = f"--EXEC_DONE--{marker_id}"
+
         # Script end comment to delimit the end of echoed input
         script_end_comment_out = f"--SCRIPT_END--{marker_id}"
 
@@ -651,7 +695,7 @@ class RailsConsoleClient:
                 start_marker_cmd,
                 command,
                 error_marker_cmd,
-                end_marker_cmd,
+                f"{end_marker_cmd}; {done_marker_cmd}",
                 end_with_comment,
             )
         else:
@@ -671,11 +715,14 @@ class RailsConsoleClient:
 
         # Execute in tmux
         if suppress_output:
-            # For suppressed multi-line scripts, avoid marker waits entirely to reduce fragility/noise
+            # Suppressed scripts skip *echo* matching (a wrapped multi-line
+            # paste makes the echo unreliable to match) but still wait for
+            # their end marker: it is what tells the caller the script
+            # finished rather than merely started.
             tmux_output = self._send_command_to_tmux(
                 wrapped_command,
                 timeout,
-                wait_for_line=None,
+                wait_for_line=done_marker_out,
                 script_end_marker=None,
             )
         else:
@@ -982,6 +1029,9 @@ class RailsConsoleClient:
         start_time = time.time()
         poll_interval = 0.05
         max_interval = 0.5
+        # Bound to the first capture: a non-positive timeout would otherwise
+        # skip the loop and return a name that was never assigned.
+        current_output = ""
 
         if marker is None:
             logger.debug("Waiting for console output without specific marker (polling only)")
@@ -1023,10 +1073,16 @@ class RailsConsoleClient:
                 msg = f"Error capturing tmux pane: {e}"
                 raise CommandExecutionError(msg) from e
 
+        # DEBUG, not ERROR: whether this is a failure is the caller's call, and
+        # only the caller knows. The script-end path raises straight after, so
+        # the exception is the signal; the suppressed path warns and lets the
+        # result-file poll adjudicate, which is a recoverable wait rather than
+        # an error. Logging ERROR here reported a completed 1581s ``sprint_epic``
+        # run as broken — the marker simply arrived after this window closed.
         if marker is not None:
-            logger.error("Marker '%s' not found after %ss", marker, timeout)
+            logger.debug("Marker '%s' not found after %ss", marker, timeout)
         else:
-            logger.error("Console output wait timed out after %ss without marker", timeout)
+            logger.debug("Console output wait timed out after %ss without marker", timeout)
         return False, current_output
 
     def _wait_for_console_ready(self, target: str, timeout: int = 5, *, reset_on_stall: bool = True) -> bool:
@@ -1097,7 +1153,11 @@ class RailsConsoleClient:
                     console_state["state"],
                 )
                 time.sleep(poll_interval)
-                poll_interval *= 2
+                # Capped: this wait now covers whole batches, and an uncapped
+                # doubling reaches minute-long sleeps that overshoot the
+                # deadline and bill the run for idle time after the console
+                # already came back.
+                poll_interval = min(poll_interval * 2, 2.0)
             except subprocess.SubprocessError as e:
                 logger.exception("Error checking console state")
                 msg = f"Error checking console state: {e}"
@@ -1140,6 +1200,9 @@ class RailsConsoleClient:
 
         """
         target = self._get_target()
+        # Budget for the readiness check after the command; trimmed when a
+        # completion wait has already spent it.
+        ready_timeout = timeout
 
         # ``reset_on_stall=True``: a console parked on a continuation prompt is
         # exactly the case worth recovering from, and Ctrl+C recovers it. With
@@ -1205,7 +1268,7 @@ class RailsConsoleClient:
                         snippet = self._extract_error_summary(pane_output)
                         msg = f"Rails console crashed before script-end echo: {snippet}"
                         raise ConsoleNotReadyError(msg)
-                    msg = "Script end echo not observed in console output"
+                    msg = f"Script end echo not observed in console output within {timeout}s"
                     raise CommandExecutionError(msg)
 
                 # Wait for any new output beyond script-end echo
@@ -1231,8 +1294,53 @@ class RailsConsoleClient:
                     msg = "End marker not found in tail after post-script output"
                     raise CommandExecutionError(msg)
 
-            # Now ensure prompt is ready before final capture
-            self._wait_for_console_ready(target, timeout, reset_on_stall=False)
+            elif wait_for_line:
+                # No script-end echo to key off (the suppressed-output path,
+                # which skips echo matching because a wrapped multi-line paste
+                # makes it fragile). The end marker is still printed, and it is
+                # the only honest "the script is done" signal available here.
+                #
+                # Without this wait the call returned as soon as the pane
+                # showed a prompt — which, right after a paste, is the prompt
+                # on the *echoed* command line. Every bulk create therefore
+                # reported done the instant it was sent, and its caller fell
+                # through to a result-file poll with a much shorter window of
+                # its own. Batches that outran that window looked like
+                # failures and were re-submitted while the first copy was
+                # still writing rows: duplicate work packages, and the larger
+                # the project the likelier it got.
+                #
+                # Not fatal on timeout: the console may still be working, and
+                # the caller's result-file poll is better placed to judge. A
+                # warning beats a false success.
+                found_end, pane_output = self._wait_for_console_output(target, wait_for_line, timeout)
+                if not found_end:
+                    if self._has_fatal_console_error(pane_output):
+                        snippet = self._extract_error_summary(pane_output)
+                        msg = f"Rails console crashed while running the script: {snippet}"
+                        raise ConsoleNotReadyError(msg)
+                    logger.warning(
+                        "End marker %s not seen within %ss; the script may still be running",
+                        wait_for_line,
+                        timeout,
+                    )
+                    # Already waited the full budget for a script that has not
+                    # finished; spending it a second time below on a prompt
+                    # that cannot appear until it does would double the wait
+                    # for no new information.
+                    ready_timeout = 5
+
+            # Now ensure prompt is ready before final capture. Not fatal when
+            # it times out: the console may legitimately still be working, and
+            # the callers that care (the result-file pollers) can tell a
+            # running script from a finished one via ``is_executing``. Say so
+            # loudly, though — a silent return here reads to the caller as a
+            # completed command.
+            if not self._wait_for_console_ready(target, ready_timeout, reset_on_stall=False):
+                logger.warning(
+                    "Console still evaluating after %ss; returning what the pane holds so far",
+                    ready_timeout,
+                )
 
             # After script completes, capture a compact tail; outer parser will locate markers
             tmux = self._tmux_path
