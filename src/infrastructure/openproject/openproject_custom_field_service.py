@@ -44,6 +44,66 @@ from typing import Any
 from src.infrastructure.exceptions import QueryExecutionError, RecordNotFoundError
 from src.infrastructure.openproject.openproject_client import OpenProjectClient
 
+# Ruby fragment for a new, unsaved ``cf``. OpenProject 18 validates the
+# presence of ``custom_field_section_id`` on the "sectionable" CF types
+# (User, Project); their section class is ``<type>Section``. Types without
+# such a class (WorkPackage, TimeEntry) are left alone. Uses the first
+# section by position — the instance's own — and only creates one if the
+# instance has none.
+_RUBY_ASSIGN_SECTION = """
+            begin
+              section_class = "#{cf.type}Section".safe_constantize
+              if section_class && cf.respond_to?(:custom_field_section_id=) && cf.custom_field_section_id.nil?
+                section = section_class.reorder(:position).first || section_class.create!(name: 'J2O Origin')
+                cf.custom_field_section_id = section.id
+              end
+            rescue => e
+              # Kept apart from cf.errors: the save's validation pass clears those.
+              j2o_section_error = "section: #{e.class}: #{e.message}"
+            end
+"""
+
+# Ruby fragment for a persisted WorkPackageCustomField ``cf``; sets
+# ``j2o_type_link``. A WP custom field is only readable/writable on work
+# packages of the types it is enabled for:
+#   * OpenProject < 18: ``cf.type_ids`` (custom_fields_types join table).
+#   * OpenProject 18: the CF must be an active attribute of the
+#     FormConfiguration of every TypeVariant (``custom_fields_types`` and
+#     ``type_ids`` no longer exist). ``FormConfiguration#custom_field_ids=``
+#     REPLACES the set, so the CF is added to what each form already shows.
+# Chosen by capability, not by version number.
+_RUBY_LINK_WP_CF_TO_ALL_TYPES = """
+            j2o_type_link = { 'mode' => nil, 'changed' => 0, 'errors' => [] }
+            begin
+              if cf.respond_to?(:type_ids)
+                j2o_type_link['mode'] = 'type_ids'
+                if cf.type_ids.empty?
+                  cf.type_ids = Type.all.pluck(:id)
+                  cf.save!
+                  j2o_type_link['changed'] = cf.type_ids.size
+                end
+              elsif defined?(::FormConfiguration) && ::FormConfiguration.method_defined?(:custom_field_ids=) && defined?(::TypeVariant)
+                j2o_type_link['mode'] = 'form_configuration'
+                form_ids = ::TypeVariant.where.not(form_configuration_id: nil).distinct.pluck(:form_configuration_id)
+                ::FormConfiguration.where(id: form_ids).find_each do |form|
+                  begin
+                    current = form.custom_fields.pluck(:id)
+                    next if current.include?(cf.id)
+                    form.custom_field_ids = current | [cf.id]
+                    form.save! if form.changed_for_autosave?
+                    j2o_type_link['changed'] += 1
+                  rescue => e
+                    j2o_type_link['errors'] << "form #{form.id}: #{e.class}: #{e.message}"
+                  end
+                end
+              else
+                j2o_type_link['errors'] << 'no known way to enable a work package custom field for types'
+              end
+            rescue => e
+              j2o_type_link['errors'] << "#{e.class}: #{e.message}"
+            end
+"""
+
 
 class OpenProjectCustomFieldService:
     """Read/write helpers for OpenProject CustomField records."""
@@ -297,6 +357,7 @@ class OpenProjectCustomFieldService:
         searchable_str = "true" if searchable else "false"
 
         ruby = f"""
+          j2o_section_error = nil
           cf = CustomField.find_by(type: '{escape_ruby_single_quoted(cf_type)}', name: '{escape_ruby_single_quoted(name)}')
           if !cf
             cf = CustomField.new(name: '{escape_ruby_single_quoted(name)}', field_format: '{escape_ruby_single_quoted(field_format)}', is_required: false, type: '{escape_ruby_single_quoted(cf_type)}')
@@ -308,15 +369,8 @@ class OpenProjectCustomFieldService:
               cf.searchable = {searchable_str}
             rescue
             end
+            {_RUBY_ASSIGN_SECTION}
             cf.save
-            # For WorkPackageCustomField, explicitly enable for all types
-            if cf.type == 'WorkPackageCustomField' && cf.type_ids.empty?
-              begin
-                cf.type_ids = Type.all.pluck(:id)
-                cf.save
-              rescue
-              end
-            end
           else
             # Update searchable if it doesn't match
             begin
@@ -326,32 +380,42 @@ class OpenProjectCustomFieldService:
               end
             rescue
             end
-            # Ensure WP CFs are enabled for all types
-            if cf.type == 'WorkPackageCustomField' && cf.type_ids.empty?
-              begin
-                cf.type_ids = Type.all.pluck(:id)
-                cf.save
-              rescue
-              end
-            end
           end
-          if cf && cf.type == 'UserCustomField'
+          j2o_type_link = nil
+          if cf.persisted? && cf.type == 'WorkPackageCustomField'
+            {_RUBY_LINK_WP_CF_TO_ALL_TYPES}
+          end
+          if cf.persisted? && cf.type == 'UserCustomField'
             begin
               cf.activate! if cf.respond_to?(:active?) && !cf.active?
             rescue
             end
           end
-          cf && cf.as_json(only: [:id, :name, :field_format, :type])
+          if cf.persisted?
+            cf.as_json(only: [:id, :name, :field_format, :type]).merge('type_link' => j2o_type_link)
+          else
+            {{ 'error' => (cf.errors.full_messages + [j2o_section_error]).compact.join('; ') }}
+          end
         """
         try:
             result = self._client.execute_json_query(ruby)
-            if isinstance(result, dict) and result.get("id"):
-                return result
-            msg = f"Failed ensuring {cf_type} '{name}'"
-            raise QueryExecutionError(msg)
         except Exception as e:
             msg = f"Failed to ensure custom field '{name}' ({cf_type}): {e}"
             raise QueryExecutionError(msg) from e
+        if not (isinstance(result, dict) and result.get("id")):
+            reason = result.get("error") if isinstance(result, dict) else None
+            msg = f"Failed to ensure custom field '{name}' ({cf_type}): {reason or f'unexpected result {result!r}'}"
+            raise QueryExecutionError(msg)
+        link = result.pop("type_link", None)
+        if isinstance(link, dict) and link.get("errors"):
+            # The field exists but no work package can show or store a value for it.
+            self._logger.error(
+                "Custom field '%s' (id %s) is not enabled on every work package type: %s",
+                name,
+                result["id"],
+                "; ".join(str(e) for e in link["errors"]),
+            )
+        return result
 
     def remove_custom_field(self, name: str, *, cf_type: str | None = None) -> dict[str, int]:
         """Remove CustomField records matching the provided name/type.
