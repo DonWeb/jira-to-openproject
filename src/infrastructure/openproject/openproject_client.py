@@ -1136,6 +1136,13 @@ class OpenProjectClient:
         """
         return self.users.get_users()
 
+    def invalidate_users_cache(self) -> None:
+        """Drop the cached user list.
+
+        Thin delegator over ``self.users.invalidate_users_cache``.
+        """
+        self.users.invalidate_users_cache()
+
     def get_user(self, user_identifier: int | str) -> dict[str, Any]:
         """Get a single user by id, email, or login.
 

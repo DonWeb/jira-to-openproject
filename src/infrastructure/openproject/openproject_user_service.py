@@ -50,6 +50,21 @@ class OpenProjectUserService:
         self._client = client
         self._logger = client.logger
 
+    # ── cache control ────────────────────────────────────────────────────
+
+    def invalidate_users_cache(self) -> None:
+        """Drop every cached view of the user list.
+
+        ``get_users`` serves the same list for ``USERS_CACHE_TTL_SECONDS``.
+        Anything that writes users (bulk creation) must call this, or the
+        next read inside the TTL returns the list from *before* the write —
+        which made the user mapping lose every user it had just created.
+        """
+        client = self._client
+        client._users_cache = None
+        client._users_cache_time = None
+        client._users_by_email_cache = {}
+
     # ── reads ────────────────────────────────────────────────────────────
 
     def get_users(self) -> list[dict[str, Any]]:

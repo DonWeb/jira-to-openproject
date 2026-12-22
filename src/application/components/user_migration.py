@@ -119,6 +119,18 @@ def _backfill_unmapped_users_from_op(
     return n
 
 
+def _op_status_for_jira_user(jira_user: dict[str, Any] | None) -> str:
+    """OpenProject status for a user created from Jira.
+
+    A user deactivated in Jira is created ``locked``: the account exists (so
+    its history keeps an author) but cannot log in. Only an explicit
+    ``active: False`` locks; a payload without the flag stays ``active``.
+    """
+    if isinstance(jira_user, dict) and jira_user.get("active") is False:
+        return "locked"
+    return "active"
+
+
 def _apply_created_user_ids_to_mapping(
     batch: list[dict[str, Any]],
     meta: list[dict[str, Any]],
@@ -1405,7 +1417,7 @@ class UserMigration(BaseMigration):
                             "lastname": last_name,
                             "mail": email,
                             "admin": False,
-                            "status": "active",
+                            "status": _op_status_for_jira_user(jira_payload),
                         }
                         if cf_payload:
                             user_record["custom_fields"] = cf_payload
@@ -1602,6 +1614,12 @@ class UserMigration(BaseMigration):
             total,
         )
 
+        # The client caches the user list for minutes. Without dropping it, the
+        # backfill and the mapping rebuild below both read the list from BEFORE
+        # the creation, and the mapping loses every user just created.
+        if created:
+            self._refresh_openproject_users()
+
         try:
             provenance_stats = self.backfill_user_origin_metadata()
             self.logger.info(
@@ -1614,8 +1632,9 @@ class UserMigration(BaseMigration):
             self.logger.warning("Failed to backfill user origin metadata: %s", e)
 
         # Refresh OpenProject cache and mapping now that provenance has been updated
-        self.extract_openproject_users(force=True)
+        self._refresh_openproject_users()
         self.create_user_mapping()
+        self._warn_created_users_missing_from_mapping(created_users)
 
         return {
             "created": created,
@@ -1624,6 +1643,40 @@ class UserMigration(BaseMigration):
             "created_count": created,  # Add for test compatibility
             "created_users": created_users,
         }
+
+    def _refresh_openproject_users(self) -> None:
+        """Re-read the OpenProject users, bypassing BOTH caches.
+
+        ``extract_openproject_users(force=True)`` only skips this component's
+        own copy; ``op_client.get_users()`` keeps a second, time-based cache.
+        """
+        invalidate = getattr(self.op_client, "invalidate_users_cache", None)
+        if callable(invalidate):
+            invalidate()
+        self.extract_openproject_users(force=True)
+
+    def _warn_created_users_missing_from_mapping(self, created_users: list[dict[str, Any]]) -> None:
+        """Say so loudly when a user created in this run is absent from the mapping.
+
+        Every downstream component resolves authors, assignees and watchers
+        through the mapping; a created-but-unmapped user is silently dropped
+        from all of them.
+        """
+        created_ids = {int(u["id"]) for u in created_users if u.get("id")}
+        if not created_ids:
+            return
+        mapped_ids = {
+            int(entry["openproject_id"])
+            for entry in self.user_mapping.values()
+            if isinstance(entry, dict) and entry.get("openproject_id")
+        }
+        missing = sorted(created_ids - mapped_ids)
+        if missing:
+            self.logger.error(
+                "%d user(s) created in this run are missing from the user mapping (OpenProject ids: %s)",
+                len(missing),
+                missing,
+            )
 
     def backfill_user_origin_metadata(self) -> dict[str, int]:
         """Update origin custom fields and timezone for existing OpenProject users."""
