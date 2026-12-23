@@ -11,6 +11,12 @@ Run of 2026-12-22 against OpenProject 18.0.3 (see ``Respuestas/probe_op18*.json`
   ``custom_fields_types`` table. A WP CF is now enabled for a type by being
   an active attribute of the ``FormConfiguration`` its ``TypeVariant`` uses.
 
+Run of 2026-12-23 (``Respuestas/probe_op18_c.json``): the link failed on the
+Epic and User story forms, the only ones with an embedded table, because
+OpenProject 18.0.3's ``FormConfiguration#custom_field_ids=`` rebuilds a query
+group as an attribute group holding a ``Query``. The link now saves the groups
+through ``attribute_groups=`` with the query group wrapped as ``[query]``.
+
 The Ruby fragments are exercised with a real ``ruby`` against minimal fakes
 of those models (skipped when ``ruby`` is not installed).
 """
@@ -100,19 +106,68 @@ class Chain
   def pluck(*) = @values
 end
 
+# OpenProject 18.0.3 form groups, as far as the link touches them.
+class Query
+  attr_reader :id
+  def initialize(id) = @id = id
+  def [](_attr) = nil                       # ActiveRecord#[] with an unknown attribute
+end
+
+module Type
+  class AttributeGroup
+    attr_reader :key, :attributes, :display_name
+    attr_accessor :record_id
+    def initialize(key, attributes, display_name = nil) = (@key, @attributes, @display_name = key, attributes, display_name)
+  end
+
+  class QueryGroup
+    attr_reader :key, :attributes, :display_name
+    attr_accessor :record_id
+    alias query attributes                  # as in app/models/type/query_group.rb
+    def initialize(key, query, display_name = nil) = (@key, @attributes, @display_name = key, query, display_name)
+  end
+end
+
 class Form
-  attr_reader :id, :ids, :assignments
-  def initialize(id, ids)
+  attr_reader :id, :saves
+  def initialize(id, groups)
     @id = id
-    @ids = ids
-    @assignments = 0
+    @groups = groups
+    @saves = 0
   end
-  def custom_fields = Chain.new(@ids)
-  def custom_field_ids=(value)
-    @ids = value
-    @assignments += 1
+
+  def attribute_groups = @staged || @groups
+
+  # Type::AttributeGroups#to_attribute_group_class / #group_from_tuple
+  def attribute_groups=(tuples)
+    @staged = tuples.map do |key, attributes, display_name, record_id|
+      first = attributes[0]
+      group = first.is_a?(Query) ? Type::QueryGroup.new(key, first, display_name) : Type::AttributeGroup.new(key, attributes, display_name)
+      group.tap { _1.record_id = record_id }
+    end
   end
-  def changed_for_autosave? = false
+
+  # before_save -> AttributeGroupRows#signature_of
+  def save!
+    return unless @staged
+    @staged.each { |g| g.attributes.map(&:to_s) unless g.is_a?(Type::QueryGroup) }
+    @groups = @staged
+    @staged = nil
+    @saves += 1
+  end
+
+  # OpenProject 18.0.3 CustomFieldPlacement: a query group goes over as [key, query].
+  def custom_field_ids=(ids)
+    self.attribute_groups = @groups.map { |g| [g.key, g.attributes, g.display_name, g.record_id] }
+    save!
+  end
+
+  def custom_fields
+    ids = @groups.reject { _1.is_a?(Type::QueryGroup) }.flat_map(&:attributes).filter_map { _1.to_s[/\Acustom_field_(\d+)\z/, 1]&.to_i }
+    Chain.new(ids)
+  end
+
+  def layout = @groups.map { |g| [g.class.name.split('::').last, g.key, g.is_a?(Type::QueryGroup) ? "query##{g.query.id}" : g.attributes, g.record_id] }
 end
 
 class FormList
@@ -121,12 +176,20 @@ class FormList
 end
 
 class FormConfiguration
-  def custom_field_ids=(_value); end
+  def attribute_groups=(_value); end
   def self.where(id:) = FormList.new($forms.select { |f| id.include?(f.id) })
 end
 
 class TypeVariant
   def self.where(*) = Chain.new($variant_form_ids)
+end
+
+AG = Type::AttributeGroup
+def task_form(id, other) = Form.new(id, [AG.new(:people, ['assignee']).tap { _1.record_id = id * 10 }, AG.new(:other, other).tap { _1.record_id = id * 10 + 1 }])
+def epic_form(id)
+  Form.new(id, [Type::QueryGroup.new('User stories and bugs', Query.new(1)).tap { _1.record_id = 6 },
+                AG.new(:people, ['assignee']).tap { _1.record_id = 7 },
+                AG.new(:other, ['position']).tap { _1.record_id = 10 }])
 end
 """
 
@@ -150,12 +213,13 @@ def test_generated_script_is_valid_ruby(cf_type: str) -> None:
 
 
 @needs_ruby
-def test_form_configuration_link_adds_to_existing_fields_and_is_idempotent() -> None:
+def test_form_configuration_link_adds_to_other_group_and_is_idempotent() -> None:
     program = (
         _FAKES
         + r"""
-$forms = [Form.new(1, [50]), Form.new(2, []), Form.new(9, [7]), Form.new(8, [])]
-$variant_form_ids = [1, 2, 9]          # form 8 ("Default form") is used by no variant
+$forms = [task_form(1, ['position', 'custom_field_50']), task_form(2, ['position']), task_form(9, ['custom_field_7']),
+          Form.new(3, [AG.new(:people, ['assignee'])]), task_form(8, [])]
+$variant_form_ids = [1, 2, 9, 3]       # form 8 ("Default form") is used by no variant
 cf = Struct.new(:id, :type).new(7, 'WorkPackageCustomField')
 2.times do
 """
@@ -163,17 +227,68 @@ cf = Struct.new(:id, :type).new(7, 'WorkPackageCustomField')
         + r"""
   puts j2o_type_link.inspect
 end
-puts $forms.map { |f| [f.id, f.ids, f.assignments] }.inspect
+$forms.each { |f| puts [f.id, f.layout, f.saves].inspect }
 """
     )
-    first, second, forms = _run_ruby(program).splitlines()
+    first, second, *forms = _run_ruby(program).splitlines()
 
     assert '"mode" => "form_configuration"' in first
-    assert '"changed" => 2' in first, "forms 1 and 2 gain the field; form 9 already had it"
+    assert '"changed" => 3' in first, "forms 1, 2 and 3 gain the field; form 9 already had it"
+    assert '"errors" => []' in first
     assert '"changed" => 0' in second, "second run must change nothing"
-    assert forms == "[[1, [50, 7], 1], [2, [7], 1], [9, [7], 0], [8, [], 0]]", (
-        "fields already on a form are kept, unused forms are untouched"
+    assert forms == [
+        '[1, [["AttributeGroup", :people, ["assignee"], 10], ["AttributeGroup", :other, ["position", "custom_field_50", "custom_field_7"], 11]], 1]',
+        '[2, [["AttributeGroup", :people, ["assignee"], 20], ["AttributeGroup", :other, ["position", "custom_field_7"], 21]], 1]',
+        '[9, [["AttributeGroup", :people, ["assignee"], 90], ["AttributeGroup", :other, ["custom_field_7"], 91]], 0]',
+        '[3, [["AttributeGroup", :people, ["assignee"], nil], ["AttributeGroup", :other, ["custom_field_7"], nil]], 1]',
+        '[8, [["AttributeGroup", :people, ["assignee"], 80], ["AttributeGroup", :other, [], 81]], 0]',
+    ], "appended to 'Other' (created when missing); existing fields kept; unused forms untouched"
+
+
+@needs_ruby
+def test_form_with_embedded_table_gets_the_field_and_keeps_its_table() -> None:
+    """Epic / User story forms on 18.0.3: the run of 2026-12-23 failed on them."""
+    program = (
+        _FAKES
+        + r"""
+$forms = [epic_form(5)]
+$variant_form_ids = [5]
+cf = Struct.new(:id, :type).new(1, 'WorkPackageCustomField')
+"""
+        + svc_mod._RUBY_LINK_WP_CF_TO_ALL_TYPES
+        + r"""
+puts j2o_type_link.inspect
+puts $forms.first.layout.inspect
+puts $forms.first.custom_fields.pluck.inspect
+"""
     )
+    link, layout, cf_ids = _run_ruby(program).splitlines()
+
+    assert '"changed" => 1' in link
+    assert '"errors" => []' in link
+    assert layout == (
+        '[["QueryGroup", "User stories and bugs", "query#1", 6], '
+        '["AttributeGroup", :people, ["assignee"], 7], '
+        '["AttributeGroup", :other, ["position", "custom_field_1"], 10]]'
+    ), "the embedded table stays a query group with the same Query and row"
+    assert cf_ids == "[1]"
+
+
+@needs_ruby
+def test_fake_reproduces_the_op_18_0_3_setter_bug() -> None:
+    """Guards the fake itself: OpenProject's own ``custom_field_ids=`` fails on an embedded table."""
+    program = (
+        _FAKES
+        + r"""
+begin
+  epic_form(5).custom_field_ids = [1]
+  puts 'no error'
+rescue NoMethodError => e
+  puts e.message
+end
+"""
+    )
+    assert "undefined method 'map'" in _run_ruby(program)
 
 
 @needs_ruby

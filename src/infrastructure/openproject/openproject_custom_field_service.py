@@ -69,8 +69,16 @@ _RUBY_ASSIGN_SECTION = """
 #   * OpenProject < 18: ``cf.type_ids`` (custom_fields_types join table).
 #   * OpenProject 18: the CF must be an active attribute of the
 #     FormConfiguration of every TypeVariant (``custom_fields_types`` and
-#     ``type_ids`` no longer exist). ``FormConfiguration#custom_field_ids=``
-#     REPLACES the set, so the CF is added to what each form already shows.
+#     ``type_ids`` no longer exist). The CF is appended to each form's "Other"
+#     group (where OpenProject itself places new fields) and the groups are
+#     saved through ``FormConfiguration#attribute_groups=``, the setter the
+#     form configuration screen uses; nothing else on the form changes.
+#     ``FormConfiguration#custom_field_ids=`` is NOT used: on 18.0.3 its
+#     ``CustomFieldPlacement`` hands an embedded-table group over as
+#     ``[key, query]`` instead of ``[key, [query]]``, the group is rebuilt as an
+#     attribute group holding a Query, and the save dies with "undefined method
+#     'map' for an instance of Query" (Epic and User story forms; see
+#     ``Respuestas/Errores_CF_formularios_OP18.md``).
 # Chosen by capability, not by version number.
 _RUBY_LINK_WP_CF_TO_ALL_TYPES = """
             j2o_type_link = { 'mode' => nil, 'changed' => 0, 'errors' => [] }
@@ -82,15 +90,28 @@ _RUBY_LINK_WP_CF_TO_ALL_TYPES = """
                   cf.save!
                   j2o_type_link['changed'] = cf.type_ids.size
                 end
-              elsif defined?(::FormConfiguration) && ::FormConfiguration.method_defined?(:custom_field_ids=) && defined?(::TypeVariant)
+              elsif defined?(::FormConfiguration) && ::FormConfiguration.method_defined?(:attribute_groups=) && defined?(::TypeVariant)
                 j2o_type_link['mode'] = 'form_configuration'
                 form_ids = ::TypeVariant.where.not(form_configuration_id: nil).distinct.pluck(:form_configuration_id)
                 ::FormConfiguration.where(id: form_ids).find_each do |form|
                   begin
-                    current = form.custom_fields.pluck(:id)
-                    next if current.include?(cf.id)
-                    form.custom_field_ids = current | [cf.id]
-                    form.save! if form.changed_for_autosave?
+                    next if form.custom_fields.pluck(:id).include?(cf.id)
+                    j2o_groups = form.attribute_groups.map do |g|
+                      if defined?(::Type::QueryGroup) && g.is_a?(::Type::QueryGroup)
+                        # Same group, same Query, same row: only wrapped the way the setter expects.
+                        [g.key, [g.query], g.display_name, g.record_id]
+                      else
+                        [g.key, g.attributes.dup, g.display_name, g.record_id]
+                      end
+                    end
+                    j2o_other = j2o_groups.find { |k, attrs, *| k.to_s == 'other' && !attrs.first.is_a?(::Query) }
+                    if j2o_other
+                      j2o_other[1] = j2o_other[1] + ["custom_field_#{cf.id}"]
+                    else
+                      j2o_groups << [:other, ["custom_field_#{cf.id}"]]
+                    end
+                    form.attribute_groups = j2o_groups
+                    form.save!
                     j2o_type_link['changed'] += 1
                   rescue => e
                     j2o_type_link['errors'] << "form #{form.id}: #{e.class}: #{e.message}"
