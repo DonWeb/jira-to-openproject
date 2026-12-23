@@ -364,6 +364,14 @@ class OpenProjectClient:
         """Thin delegator over ``self.project_setup.ensure_reporting_project``."""
         return self.project_setup.ensure_reporting_project(identifier, name)
 
+    def uses_semantic_project_identifiers(self) -> bool:
+        """Thin delegator over ``self.project_setup.uses_semantic_project_identifiers``."""
+        return self.project_setup.uses_semantic_project_identifiers()
+
+    def project_identifier_for(self, legacy_identifier: str) -> str:
+        """Thin delegator over ``self.project_setup.project_identifier_for``."""
+        return self.project_setup.project_identifier_for(legacy_identifier)
+
     def _generate_unique_temp_filename(self, base_name: str) -> str:
         """Generate a temporary filename; stable for tests, unique in prod.
 

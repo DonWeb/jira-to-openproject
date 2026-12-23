@@ -52,6 +52,54 @@ class OpenProjectProjectSetupService:
     def __init__(self, client: OpenProjectClient) -> None:
         self._client = client
         self._logger = client.logger
+        self._semantic_identifiers: bool | None = None
+
+    # ── project identifier rule ────────────────────────────────────────
+
+    def uses_semantic_project_identifiers(self) -> bool:
+        """Whether the instance enforces OpenProject 18's identifier rule (``A-Z0-9_``, ≤10).
+
+        Asked of the instance itself, once per client: validates two unsaved
+        probe projects (lowercase and uppercase identifier) and reads which
+        one the validators reject. Nothing is saved. Errors about uniqueness
+        are ignored so a coincidental clash cannot flip the answer. When the
+        question cannot be answered the legacy rule is assumed, as before.
+        """
+        if self._semantic_identifiers is not None:
+            return self._semantic_identifiers
+        script = (
+            "probe = lambda do |ident|\n"
+            "  p = Project.new(name: 'J2O identifier probe', identifier: ident)\n"
+            "  p.valid?\n"
+            "  p.errors.details[:identifier].map { |d| d[:error].to_s }.reject { |e| e == 'taken' }\n"
+            "end\n"
+            "{ lower: probe.call('zzj2oprobe'), upper: probe.call('ZZJ2OPROB') }\n"
+        )
+        try:
+            result = self._client.execute_json_query(script)
+            lower_errors = result.get("lower") if isinstance(result, dict) else None
+            upper_errors = result.get("upper") if isinstance(result, dict) else None
+            if not isinstance(lower_errors, list) or not isinstance(upper_errors, list):
+                msg = f"unexpected probe result {result!r}"
+                raise TypeError(msg)
+        except Exception as exc:
+            self._logger.warning("Could not detect the project identifier rule (%s); assuming the legacy rule", exc)
+            self._semantic_identifiers = False
+            return False
+        self._semantic_identifiers = bool(lower_errors) and not upper_errors
+        self._logger.info(
+            "Project identifier rule: %s",
+            "OpenProject 18 (A-Z, 0-9, _; at most 10)" if self._semantic_identifiers else "legacy (lowercase, dashes)",
+        )
+        return self._semantic_identifiers
+
+    def project_identifier_for(self, legacy_identifier: str) -> str:
+        """Translate a legacy-style identifier into the form this instance accepts."""
+        if self.uses_semantic_project_identifiers():
+            from src.utils.project_identifier import semantic_project_identifier
+
+            return semantic_project_identifier(legacy_identifier)
+        return legacy_identifier
 
     # ── reporting project ──────────────────────────────────────────────
 
@@ -76,20 +124,22 @@ class OpenProjectProjectSetupService:
 
         clean_identifier = re.sub(r"[^a-z0-9-]", "-", identifier.lower()).strip("-")
         clean_identifier = re.sub(r"-+", "-", clean_identifier) or "j2o-reporting"
+        # OpenProject 18 rejects lowercase/dashes: translate to its rule there.
+        clean_identifier = self.project_identifier_for(clean_identifier)
         clean_name = name.strip() or "Jira Dashboards"
 
-        # ``clean_identifier`` is sanitised by the regex above to only
-        # contain ``[a-z0-9-]`` so embedding it via single-quoted Ruby
-        # string is safe; ``clean_name`` goes through
-        # ``escape_ruby_single_quoted`` because it may contain quotes
-        # and other Ruby-meaningful characters.
+        # ``clean_identifier`` is sanitised above to only contain
+        # ``[a-z0-9-]`` (legacy) or ``[A-Z0-9_]`` (OpenProject 18), so
+        # embedding it via single-quoted Ruby string is safe; ``clean_name``
+        # goes through ``escape_ruby_single_quoted`` because it may contain
+        # quotes and other Ruby-meaningful characters.
         script = (
             "begin\n"
             "  user = User.admin.first || User.active.first || User.first\n"
             "  raise 'no admin user available' unless user\n"
             f"  identifier = '{clean_identifier}'\n"
             f"  display_name = '{escape_ruby_single_quoted(clean_name)}'\n"
-            "  project = Project.find_by(identifier: identifier)\n"
+            "  project = Project.where('LOWER(identifier) = LOWER(?)', identifier).first\n"
             "  created = false\n"
             "  unless project\n"
             "    if defined?(::Projects::CreateService)\n"

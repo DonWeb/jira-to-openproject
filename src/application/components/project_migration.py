@@ -69,8 +69,10 @@ from src.infrastructure.openproject.openproject_client import (
     OpenProjectClient,
     escape_ruby_single_quoted,
 )
+from src.infrastructure.openproject.ruby_type_compat import ruby_enable_type_in_project
 from src.mappings.mappings import Mappings
 from src.models import ComponentResult, JiraComponentLead, JiraProject
+from src.utils.project_identifier import semantic_project_identifier
 
 # Constants for filenames
 JIRA_PROJECTS_FILE = "jira_projects.json"
@@ -90,6 +92,26 @@ PROJECT_CATEGORY_CF_NAME = "Jira Project Category"
 PROJECT_TYPE_CF_NAME = "Jira Project Type"
 PROJECT_URL_CF_NAME = "Jira Project URL"
 PROJECT_AVATAR_CF_NAME = "Jira Project Avatar URL"
+JIRA_PROJECT_KEY_CF_NAME = "Jira Project Key"
+JIRA_PROJECT_ID_CF_NAME = "Jira Project ID"
+JIRA_BASE_URL_CF_NAME = "Jira Base URL"
+
+
+def _name_key(name: str | None) -> str:
+    """Comparison key for project names: case- and whitespace-insensitive.
+
+    Jira had ``"User Experience "`` (trailing blank) where the pre-created
+    OpenProject project is ``"User Experience"``; an exact match missed it.
+    """
+    return " ".join((name or "").split()).lower()
+
+
+def _legacy_project_identifier(jira_key: str) -> str:
+    """Identifier under the OpenProject < 18 rule (lowercase, dashes)."""
+    identifier = re.sub(r"[^a-zA-Z0-9]", "-", jira_key.lower())
+    if identifier and not identifier[0].isalpha():
+        identifier = "p-" + identifier
+    return identifier[:100]
 
 
 @register_entity_types("projects")
@@ -136,9 +158,6 @@ class ProjectMigration(BaseMigration):
         self._created_projects = 0
 
         # IDs for project-level custom fields used as source of truth
-        self.cf_jira_project_key_id: int | None = None
-        self.cf_jira_project_id_id: int | None = None
-        self.cf_jira_base_url_id: int | None = None
         self.cf_jira_project_lead_id: int | None = None
 
         self.account_custom_field_id = None
@@ -222,26 +241,6 @@ class ProjectMigration(BaseMigration):
             logger.info("Extracting projects from OpenProject…")
 
         self.op_projects = self.op_client.get_projects()
-
-        # Ensure presence (or cache IDs) of project custom fields for Jira linkage
-        try:
-            cf_names = [
-                "Jira Project Key",
-                "Jira Project ID",
-                "Jira Base URL",
-            ]
-            existing = self.op_client.batch_get_custom_fields_by_names(cf_names)
-
-            def _get_cf_id(name: str) -> int | None:
-                rec = existing.get(name)
-                return rec.get("id") if isinstance(rec, dict) else None
-
-            self.cf_jira_project_key_id = _get_cf_id("Jira Project Key")
-            self.cf_jira_project_id_id = _get_cf_id("Jira Project ID")
-            self.cf_jira_base_url_id = _get_cf_id("Jira Base URL")
-        except Exception as _e:
-            # Non-fatal: creation will be attempted later if needed
-            pass
 
         logger.info("Extracted %s projects from OpenProject", len(self.op_projects))
 
@@ -563,6 +562,26 @@ class ProjectMigration(BaseMigration):
                             "project_id": op_id,
                             "name": PROJECT_LEAD_DISPLAY_CF_NAME,
                             "value": safe_display,
+                            "field_format": "string",
+                        },
+                    )
+
+            # Jira origin of the project. Written through the project-attribute
+            # path (section + per-project mapping) for created AND pre-existing
+            # projects; the creation script used to attempt this itself, with
+            # field ids that never resolved and values of another project.
+            jira_origin = {
+                JIRA_PROJECT_KEY_CF_NAME: jira_project.get("key") or jira_project.get("jira_key"),
+                JIRA_PROJECT_ID_CF_NAME: jira_project.get("id") or jira_project.get("jira_id"),
+                JIRA_BASE_URL_CF_NAME: config.jira_config.get("url"),
+            }
+            for cf_name, raw_value in jira_origin.items():
+                if raw_value:
+                    attributes_data.append(
+                        {
+                            "project_id": op_id,
+                            "name": cf_name,
+                            "value": self._sanitize_cf_value(str(raw_value)),
                             "field_format": "string",
                         },
                     )
@@ -914,6 +933,49 @@ class ProjectMigration(BaseMigration):
 
         return company
 
+    def _project_identifier(self, jira_key: str, taken: set[str]) -> str:
+        """Identifier for a Jira project under the rule the instance enforces.
+
+        OpenProject 18 accepts only ``[A-Z0-9_]``, a leading letter and at most
+        10 characters; older versions take the lowercase, dashed form. ``taken``
+        collects the identifiers handed out in this run (uppercased) so that two
+        keys truncated to the same 10 characters do not collide.
+        """
+        try:
+            semantic = self.op_client.uses_semantic_project_identifiers() is True
+        except Exception as exc:
+            logger.warning("Could not detect the project identifier rule, using the legacy one: %s", exc)
+            semantic = False
+        identifier = (
+            semantic_project_identifier(jira_key, taken=taken) if semantic else _legacy_project_identifier(jira_key)
+        )
+        taken.add(identifier.upper())
+        return identifier
+
+    def _existing_project_mapping_entry(
+        self,
+        jira_project: dict[str, Any],
+        existing: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Mapping entry for a Jira project matched to an OpenProject project that already exists."""
+        lead_login, lead_display = self._extract_jira_lead(jira_project)
+        return {
+            "jira_key": jira_project.get("key", ""),
+            "jira_name": jira_project.get("name", ""),
+            "openproject_id": existing.get("id"),
+            "openproject_identifier": existing.get("identifier"),
+            "openproject_name": existing.get("name"),
+            "created_new": False,
+            "jira_lead": lead_login,
+            "jira_lead_display": lead_display,
+            "jira_project_type": jira_project.get("project_type_key"),
+            "jira_project_category": jira_project.get("project_category_name"),
+            "jira_project_category_id": jira_project.get("project_category_id"),
+            "jira_project_url": jira_project.get("browse_url") or jira_project.get("url"),
+            "jira_project_avatar_url": jira_project.get("avatar_url"),
+            "has_tempo_account": jira_project.get("has_tempo_account", False),
+        }
+
     def _get_existing_project_details(self, identifier: str) -> dict[str, Any] | None:
         """Robustly check if a project exists and return its details using a single optimized query.
 
@@ -944,9 +1006,10 @@ class ProjectMigration(BaseMigration):
             )  # Escape only the closing brace
 
             # Single optimized query using safe Ruby string literal syntax
-            # Using %q{} prevents any Ruby code injection while preserving the identifier exactly
+            # Using %q{} prevents any Ruby code injection while preserving the identifier exactly.
+            # Case-insensitive, like OpenProject's own uniqueness check: 'ce' must find 'CE'.
             check_query = (
-                f"p = Project.find_by(identifier: %q{{{sanitized_identifier}}}); "
+                f"p = Project.where('LOWER(identifier) = LOWER(?)', %q{{{sanitized_identifier}}}).first; "
                 "if p; [true, p.id, p.name, p.identifier]; "
                 "else; [false, nil, nil, nil]; end"
             )
@@ -1007,12 +1070,15 @@ class ProjectMigration(BaseMigration):
 
         # Create lookup dictionaries for O(1) access instead of O(n) linear search
         # This optimizes the algorithm from O(n²) to O(n)
+        # Both lookups are case-insensitive (names also whitespace-insensitive):
+        # OpenProject compares identifiers case-insensitively, and pre-created
+        # projects must be found as such instead of being re-created.
         op_projects_by_name = {}
         op_projects_by_identifier = {}
 
         for op_project in self.op_projects:
-            op_name = op_project.get("name", "").lower()
-            op_identifier = op_project.get("identifier", "")
+            op_name = _name_key(op_project.get("name"))
+            op_identifier = (op_project.get("identifier") or "").lower()
 
             if op_name:
                 op_projects_by_name[op_name] = op_project
@@ -1021,6 +1087,10 @@ class ProjectMigration(BaseMigration):
 
         # Prepare project data for bulk creation
         projects_data = []
+        # Projects already in OpenProject: they belong in the mapping and the
+        # post-setup whether or not other projects get created in this run.
+        matched_existing: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        identifiers_taken: set[str] = set()
         for _i, jira_project in enumerate(self.jira_projects):
             # Note: no refresh here; we haven't written anything yet. Reuse cached list during analysis.
 
@@ -1039,15 +1109,11 @@ class ProjectMigration(BaseMigration):
             if lead_display:
                 jira_project["lead_display"] = lead_display
 
-            # Generate identifier
-            identifier = re.sub(r"[^a-zA-Z0-9]", "-", jira_key.lower())
-            if not identifier[0].isalpha():
-                identifier = "p-" + identifier
-            identifier = identifier[:100]
+            # Generate identifier (OpenProject 18 rule when the instance enforces it)
+            identifier = self._project_identifier(jira_key, identifiers_taken)
 
             # Find if it already exists using O(1) dictionary lookups
             existing_project = None
-            jira_name_lower = jira_name.lower()
 
             # Log the current project being checked
             logger.debug(
@@ -1072,8 +1138,8 @@ class ProjectMigration(BaseMigration):
                     )
 
             # Check for existing project using O(1) lookups instead of O(n) linear search
-            name_match_project = op_projects_by_name.get(jira_name_lower)
-            identifier_match_project = op_projects_by_identifier.get(identifier)
+            name_match_project = op_projects_by_name.get(_name_key(jira_name))
+            identifier_match_project = op_projects_by_identifier.get(identifier.lower())
 
             if name_match_project:
                 logger.debug("Found existing project by name match:")
@@ -1106,6 +1172,7 @@ class ProjectMigration(BaseMigration):
                     "jira_name": jira_name,
                     "matched_existing": True,
                 }
+                matched_existing.append((jira_project, existing_project))
                 continue
             logger.debug(
                 "No existing project found for '%s' (identifier: '%s') - will create",
@@ -1156,6 +1223,7 @@ class ProjectMigration(BaseMigration):
                 "description": jira_description or "",
                 "parent_id": parent_id,
                 "jira_key": jira_key,
+                "jira_id": jira_project.get("id"),
                 "account_name": account_name,
                 "account_id": account_id,
                 "public": False,
@@ -1183,37 +1251,18 @@ class ProjectMigration(BaseMigration):
                 for jira_project in self.jira_projects:
                     jira_key = jira_project.get("key", "")
                     jira_name = jira_project.get("name", "")
-                    identifier = re.sub(r"[^a-zA-Z0-9]", "-", jira_key.lower())
-                    if identifier and not identifier[0].isalpha():
-                        identifier = "p-" + identifier
-                    identifier = identifier[:100]
+                    identifier = self._project_identifier(jira_key, set())
 
                     self._populate_additional_metadata(jira_project)
 
                     lead_login, lead_display = self._extract_jira_lead(jira_project)
 
-                    jira_name_lower = jira_name.lower()
-                    existing_by_name = op_projects_by_name.get(jira_name_lower)
-                    existing_by_identifier = op_projects_by_identifier.get(identifier)
+                    existing_by_name = op_projects_by_name.get(_name_key(jira_name))
+                    existing_by_identifier = op_projects_by_identifier.get(identifier.lower())
                     existing = existing_by_name or existing_by_identifier
 
                     if existing:
-                        mapping[jira_key] = {
-                            "jira_key": jira_key,
-                            "jira_name": jira_name,
-                            "openproject_id": existing.get("id"),
-                            "openproject_identifier": existing.get("identifier"),
-                            "openproject_name": existing.get("name"),
-                            "created_new": False,
-                            "jira_lead": lead_login,
-                            "jira_lead_display": lead_display,
-                            "jira_project_type": jira_project.get("project_type_key"),
-                            "jira_project_category": jira_project.get("project_category_name"),
-                            "jira_project_category_id": jira_project.get("project_category_id"),
-                            "jira_project_url": jira_project.get("browse_url") or jira_project.get("url"),
-                            "jira_project_avatar_url": jira_project.get("avatar_url"),
-                            "has_tempo_account": jira_project.get("has_tempo_account", False),
-                        }
+                        mapping[jira_key] = self._existing_project_mapping_entry(jira_project, existing)
                         # Collect for bulk post-setup instead of individual calls
                         bulk_setup_projects.append((int(existing.get("id")), jira_project))
                     else:
@@ -1351,24 +1400,11 @@ class ProjectMigration(BaseMigration):
 
                 # Use a Rails command with proper exception handling that returns JSON in all cases
                 # SECURITY: All dynamic fields are now properly escaped to prevent command injection
-                jira_base = escape_ruby_single_quoted(config.jira_config.get("url", ""))
-                cf_key_id = self.cf_jira_project_key_id or "nil"
-                cf_id_id = self.cf_jira_project_id_id or "nil"
-                cf_url_id = self.cf_jira_base_url_id or "nil"
-                ensure_cfs = (
-                    "begin;"
-                    " k = CustomField.find_by(type: 'ProjectCustomField', name: 'Jira Project Key');"
-                    " k ||= CustomField.create(name: 'Jira Project Key', field_format: 'string', is_required: false, is_for_all: true, type: 'ProjectCustomField');"
-                    " i = CustomField.find_by(type: 'ProjectCustomField', name: 'Jira Project ID');"
-                    " i ||= CustomField.create(name: 'Jira Project ID', field_format: 'string', is_required: false, is_for_all: true, type: 'ProjectCustomField');"
-                    " u = CustomField.find_by(type: 'ProjectCustomField', name: 'Jira Base URL');"
-                    " u ||= CustomField.create(name: 'Jira Base URL', field_format: 'string', is_required: false, is_for_all: true, type: 'ProjectCustomField');"
-                    " rescue => e; end;"
-                )
+                # The Jira Project Key/ID/Base URL attributes are written by the bulk
+                # post-setup, from each project's own data.
                 create_script = (
                     "begin\n"
-                    f"{ensure_cfs}"
-                    f"p = Project.find_by(identifier: '{identifier_escaped}');\n"
+                    f"p = Project.where('LOWER(identifier) = LOWER(?)', '{identifier_escaped}').first;\n"
                     "created = false;\n"
                     "if !p\n"
                     f"  p = Project.new(name: '{name_escaped}', identifier: '{identifier_escaped}', description: '{desc_escaped}', public: false, parent_id: {parent_id_ruby});\n"
@@ -1394,13 +1430,15 @@ class ProjectMigration(BaseMigration):
                     "    end\n"
                     "  end\n"
                     "  p.save!;\n"
+                    "  if defined?(Type) && !p.respond_to?(:types=)\n"
+                    "    Type.all.each do |t|\n"
+                    f"{ruby_enable_type_in_project('p', 't')}\n"
+                    "    end\n"
+                    "  end\n"
                     "  p.enabled_module_names = ['work_package_tracking', 'wiki'];\n"
                     "  p.save!;\n"
                     "  created = true;\n"
                     "end;\n"
-                    f"if {cf_key_id} != nil; cv = p.custom_values.find_or_initialize_by(custom_field_id: {cf_key_id}); cv.value = '{jira_key}'; cv.save; end;\n"
-                    f"if {cf_id_id} != nil; cv = p.custom_values.find_or_initialize_by(custom_field_id: {cf_id_id}); cv.value = '{jira_project.get('id', '')}'; cv.save; end;\n"
-                    f"if {cf_url_id} != nil; cv = p.custom_values.find_or_initialize_by(custom_field_id: {cf_url_id}); cv.value = '{jira_base}'; cv.save; end;\n"
                     "{ id: p.id, name: p.name, identifier: p.identifier, created_new: created }\n"
                     "rescue => e\n"
                     "  { error: e.message, error_class: e.class.name }\n"
@@ -1443,8 +1481,8 @@ class ProjectMigration(BaseMigration):
                             "name": result["name"],
                             "identifier": result["identifier"],
                             "created_new": True,
-                            "jira_lead": lead_login,
-                            "jira_lead_display": lead_display,
+                            "jira_lead": project_data.get("lead"),
+                            "jira_lead_display": project_data.get("lead_display"),
                         },
                     )
 
@@ -1552,6 +1590,9 @@ class ProjectMigration(BaseMigration):
             # Small delay to avoid overwhelming the Rails console
             time.sleep(0.2)
 
+        # Projects matched up front get the same post-setup as the ones created now.
+        bulk_setup_projects.extend((int(existing["id"]), jira_project) for jira_project, existing in matched_existing)
+
         # Execute bulk post-setup for all projects (2 Rails calls instead of N*7)
         if bulk_setup_projects:
             logger.info(
@@ -1563,8 +1604,12 @@ class ProjectMigration(BaseMigration):
             except Exception as exc:
                 logger.warning("Bulk post-setup failed: %s", exc)
 
-        # Create mapping from results
-        mapping = {}
+        # Create mapping from results, starting with the projects that already
+        # existed: rebuilding it from the created ones alone would drop them.
+        mapping = {
+            jira_project.get("key", ""): self._existing_project_mapping_entry(jira_project, existing)
+            for jira_project, existing in matched_existing
+        }
         for project in created_projects:
             jira_key = project.get("jira_key")
             if jira_key:

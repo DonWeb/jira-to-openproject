@@ -330,7 +330,7 @@ class TestProjectMigration(unittest.TestCase):
                 # Verify the malicious content is properly escaped in %q{} literal
                 # The identifier should be sanitized (closing braces escaped) and wrapped in %q{}
                 sanitized = malicious_id.replace("}", "\\}")
-                expected_pattern = f"Project.find_by(identifier: %q{{{sanitized}}})"
+                expected_pattern = f"Project.where('LOWER(identifier) = LOWER(?)', %q{{{sanitized}}})"
                 assert expected_pattern in call_args
 
                 # Reset mock for next iteration
@@ -425,7 +425,7 @@ class TestProjectMigration(unittest.TestCase):
 
                 # The identifier should be properly escaped (only closing braces need escaping)
                 sanitized = identifier.replace("}", "\\}")
-                expected_pattern = f"Project.find_by(identifier: %q{{{sanitized}}})"
+                expected_pattern = f"Project.where('LOWER(identifier) = LOWER(?)', %q{{{sanitized}}})"
                 assert expected_pattern in call_args
 
                 # Reset mock for next iteration
@@ -511,7 +511,7 @@ class TestProjectMigration(unittest.TestCase):
         # Verify query was executed with empty identifier properly escaped
         mock_op_instance.execute_query_to_json_file.assert_called()
         call_args = mock_op_instance.execute_query_to_json_file.call_args[0][0]
-        assert "Project.find_by(identifier: %q{})" in call_args
+        assert "Project.where('LOWER(identifier) = LOWER(?)', %q{}).first" in call_args
 
 
 # Define testing steps for project migration validation

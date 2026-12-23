@@ -28,6 +28,7 @@ from typing import Any
 
 from src.infrastructure.exceptions import QueryExecutionError
 from src.infrastructure.openproject.openproject_client import OpenProjectClient
+from src.infrastructure.openproject.ruby_type_compat import ruby_enable_type_in_project
 
 
 class OpenProjectProvenanceService:
@@ -111,9 +112,7 @@ class OpenProjectProvenanceService:
                 "    wp_type = Type.create!(name: type_name, is_default: false, is_milestone: false)\n"
                 "  end\n"
                 "  project = Project.find(project_id)\n"
-                "  unless project.types.include?(wp_type)\n"
-                "    project.types << wp_type\n"
-                "  end\n"
+                f"{ruby_enable_type_in_project('project', 'wp_type')}"
                 "  { id: wp_type.id, name: wp_type.name }\n"
                 "rescue => e\n"
                 "  { error: e.message }\n"
@@ -304,7 +303,9 @@ class OpenProjectProvenanceService:
 
         # Get the project (may not exist if never recorded).
         try:
-            project_result = self._client.get_project_by_identifier(self.PROJECT_IDENTIFIER)
+            project_result = self._client.get_project_by_identifier(
+                self._client.project_identifier_for(self.PROJECT_IDENTIFIER),
+            )
             if not project_result or not project_result.get("id"):
                 self._logger.info("J2O Migration project not found - no provenance data available")
                 return {}
